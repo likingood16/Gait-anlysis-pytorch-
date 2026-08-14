@@ -1,0 +1,562 @@
+import streamlit as st
+import matplotlib
+matplotlib.use("Agg")  # headless-safe backend, must be set before pyplot import
+
+import os
+import shutil
+import atexit
+import hashlib
+import tempfile
+import urllib.request
+
+import cv2
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from scipy.interpolate import UnivariateSpline
+from scipy.fftpack import fft, ifft
+import scipy.signal as sps
+
+from mediapipe.tasks.python import vision
+from mediapipe.tasks import python as mp_python
+from mediapipe import solutions
+import mediapipe as mp
+
+MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task"
+
+###### SECTION I: SESSION / TEMP FILE MANAGEMENT ######
+# Each browser session gets its own temp directory. This is registered for
+# cleanup on interpreter exit, and is also wiped whenever a *new* file is
+# uploaded so we don't leak disk space across uploads within a long-running
+# server process.
+if "work_dir" not in st.session_state:
+    st.session_state.work_dir = tempfile.mkdtemp(prefix="gait_")
+
+    def _cleanup(path):
+        shutil.rmtree(path, ignore_errors=True)
+
+    atexit.register(_cleanup, st.session_state.work_dir)
+
+
+def get_model_path():
+    """Download the pose model once into a persistent local cache dir
+    (not /tmp) so it survives reruns and isn't re-downloaded per session."""
+    cache_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "model_cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    model_path = os.path.join(cache_dir, "pose_landmarker_lite.task")
+    if not os.path.exists(model_path):
+        st.info("Downloading pose model (~5MB, one-time only)...")
+        urllib.request.urlretrieve(MODEL_URL, model_path)
+        st.success("Model downloaded!")
+    return model_path
+
+
+###### SECTION II: COMPUTER VISION - MEDIAPIPE POSE CODE BASE ######
+
+def replace_jump(signal, threshold):
+    """Interpolate over single-frame landmark spikes. Operates on a COPY
+    of the input (never mutates the caller's list) and is intentionally
+    NOT st.cache_data-wrapped: it's called on fresh per-upload data every
+    time, so caching only adds hashing overhead without saving work."""
+    signal = list(signal)
+    for n in range(1, len(signal) - 1):
+        if abs(signal[n] - signal[n - 1]) > threshold * abs(signal[n + 1] - signal[n - 1]):
+            signal[n] = (signal[n - 1] + signal[n + 1]) / 2
+    return signal
+
+
+def calculate_angle(a, b, c):
+    a = np.array(a)
+    b = np.array(b)
+    c = np.array(c)
+    radians = np.arctan2(c[1] - b[1], c[0] - b[0]) - np.arctan2(a[1] - b[1], a[0] - b[0])
+    angle = 180 - np.abs(radians * 180.0 / np.pi)
+    return angle
+
+
+def draw_overlay(image, hip, knee, ankle, joints=None, connections=None, circles=None):
+    text_hip = f"Right Hip: {hip:.1f} degrees"
+    text_knee = f"Right Knee: {knee:.1f} degrees"
+    text_ankle = f"Right Ankle: {ankle:.1f} degrees"
+    cv2.rectangle(image, (30, 10), (340, 90), (0, 0, 0), -1)
+    cv2.putText(image, text_hip, (30, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+    cv2.putText(image, text_knee, (30, 55), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+    cv2.putText(image, text_ankle, (30, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+
+    if joints:
+        for joint in joints:
+            cv2.circle(image, (int(joint["x"]), int(joint["y"])), 5, (0, 255, 0), -1)
+            rect_x, rect_y = int(joint["x"] + 10), int(joint["y"] - 25)
+            cv2.rectangle(image, (rect_x, rect_y), (rect_x + 50, rect_y + 20), (0, 0, 0), -1)
+            cv2.putText(image, joint["name"], (int(joint["x"] + 10), int(joint["y"] - 10)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 2, cv2.LINE_AA)
+    if connections:
+        for start, end in connections:
+            cv2.line(image, (int(start["x"]), int(start["y"])), (int(end["x"]), int(end["y"])), (0, 255, 0), 2)
+    if circles:
+        for c in circles:
+            cv2.circle(image, (int(c["center_x"]), int(c["center_y"])), c["radius"], c["color"], -1)
+        for j in range(len(circles) - 1):
+            cv2.line(image, (int(circles[j]["center_x"]), int(circles[j]["center_y"])),
+                      (int(circles[j + 1]["center_x"]), int(circles[j + 1]["center_y"])), (0, 255, 0), 1)
+
+
+def process_video(input_path, output_path, output_path2, scale=1.0, progress_cb=None):
+    """Runs pose detection once and writes both output videos.
+
+    Memory optimization vs. the original: instead of buffering every
+    landmark-bearing frame in RAM for a second pass, we only keep the
+    lightweight per-frame landmark coordinates (a handful of floats per
+    frame) plus the frame *index*. The corrected/second video is produced
+    by re-opening the input file and seeking to those specific frames,
+    so memory use no longer scales with video length/resolution.
+    """
+    model_path = get_model_path()
+    base_options = mp_python.BaseOptions(model_asset_path=model_path)
+    options = vision.PoseLandmarkerOptions(
+        base_options=base_options,
+        running_mode=vision.RunningMode.VIDEO,
+        num_poses=1,
+        min_pose_detection_confidence=0.5,
+        min_pose_presence_confidence=0.5,
+        min_tracking_confidence=0.5,
+    )
+    pose_detector = vision.PoseLandmarker.create_from_options(options)
+
+    cap = cv2.VideoCapture(input_path)
+    if not cap.isOpened():
+        st.warning("Could not open the input video. Please check the file and try again.")
+        return None
+
+    orig_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    orig_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    frame_width, frame_height = int(orig_w * scale), int(orig_h * scale)
+
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    out = cv2.VideoWriter(output_path, fourcc, fps, (frame_width, frame_height))
+    if not out.isOpened():
+        st.warning(f"Could not create output video at {output_path}. Check file permissions or disk space.")
+
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or None
+
+    RSHDx, RSHDy = [], []
+    RHIPx, RHIPy = [], []
+    RKNEx, RKNEy = [], []
+    RANKx, RANKy = [], []
+    RHEEx, RHEEy = [], []
+    RTOEx, RTOEy = [], []
+    LTOEy = []
+    landmark_frame_indices = []
+    angles_data = []
+
+    PL = solutions.pose.PoseLandmark
+    frame_count = -1
+    while cap.isOpened():
+        ret, frame = cap.read()
+        if not ret:
+            break
+        frame_count += 1
+        if progress_cb and total_frames:
+            progress_cb(min(frame_count / total_frames, 1.0))
+
+        if scale != 1.0:
+            frame = cv2.resize(frame, (frame_width, frame_height))
+
+        rgb_image = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_image)
+        timestamp_ms = int(cap.get(cv2.CAP_PROP_POS_MSEC))  # fixed: was *1000 (mislabelled as ms)
+        results = pose_detector.detect_for_video(mp_image, timestamp_ms)
+        bgr_image = frame
+
+        if results.pose_landmarks:
+            landmarks = results.pose_landmarks[0]
+            for lm in landmarks:
+                cx, cy = int(lm.x * frame_width), int(lm.y * frame_height)
+                cv2.circle(bgr_image, (cx, cy), 3, (0, 255, 0), -1)
+
+            def pt(name):
+                l = landmarks[PL[name].value]
+                return [l.x, l.y]
+
+            hip = calculate_angle(pt("RIGHT_SHOULDER"), pt("RIGHT_HIP"), pt("RIGHT_KNEE"))
+            knee = -1 * calculate_angle(pt("RIGHT_HIP"), pt("RIGHT_KNEE"), pt("RIGHT_ANKLE"))
+            ankle = -1 * calculate_angle(pt("RIGHT_KNEE"), pt("RIGHT_ANKLE"), pt("RIGHT_HEEL"))
+
+            draw_overlay(bgr_image, hip, knee, ankle)
+
+            RSHDx.append(landmarks[PL.RIGHT_SHOULDER.value].x); RSHDy.append(landmarks[PL.RIGHT_SHOULDER.value].y)
+            RHIPx.append(landmarks[PL.RIGHT_HIP.value].x); RHIPy.append(landmarks[PL.RIGHT_HIP.value].y)
+            RKNEx.append(landmarks[PL.RIGHT_KNEE.value].x); RKNEy.append(landmarks[PL.RIGHT_KNEE.value].y)
+            RANKx.append(landmarks[PL.RIGHT_ANKLE.value].x); RANKy.append(landmarks[PL.RIGHT_ANKLE.value].y)
+            RHEEx.append(landmarks[PL.RIGHT_HEEL.value].x); RHEEy.append(landmarks[PL.RIGHT_HEEL.value].y)
+            RTOEx.append(landmarks[PL.RIGHT_FOOT_INDEX.value].x); RTOEy.append(landmarks[PL.RIGHT_FOOT_INDEX.value].y)
+            LTOEy.append(landmarks[PL.LEFT_FOOT_INDEX.value].y)
+            landmark_frame_indices.append(frame_count)
+
+            angles_data.append({
+                "Time (s)": frame_count / fps,
+                "Hip Flexion-Extension (deg)": hip,
+                "Knee Flexion-Extension (deg)": knee,
+                "Ankle Dorsiflexion-Plantarflexion (deg)": ankle,
+            })
+
+        out.write(bgr_image)
+
+    cap.release()
+    out.release()
+
+    if not angles_data:
+        st.warning("No pose landmarks detected in the video.")
+        return None
+
+    # Noise correction on the compact per-frame series (cheap, no frame data involved)
+    fRSHDx, fRSHDy = replace_jump(RSHDx, 1.5), replace_jump(RSHDy, 1.5)
+    fRHIPx, fRHIPy = replace_jump(RHIPx, 1.5), replace_jump(RHIPy, 1.5)
+    fRKNEx, fRKNEy = replace_jump(RKNEx, 1.5), replace_jump(RKNEy, 1.5)
+    fRANKx, fRANKy = replace_jump(RANKx, 1.5), replace_jump(RANKy, 1.5)
+    fRHEEx, fRHEEy = replace_jump(RHEEx, 1.5), replace_jump(RHEEy, 1.5)
+    fRTOEx, fRTOEy = replace_jump(RTOEx, 1.5), replace_jump(RTOEy, 1.5)
+    fLTOEy = replace_jump(LTOEy, 1.5)
+
+    # Second pass: reopen the input (not stored frames) and only touch the
+    # frames that had a detection, using corrected coordinates.
+    out2 = cv2.VideoWriter(output_path2, fourcc, fps, (frame_width, frame_height))
+    if not out2.isOpened():
+        st.warning(f"Could not create output video at {output_path2}. Check file permissions or disk space.")
+
+    cap2 = cv2.VideoCapture(input_path)
+    idx_set_pos = 0
+    frame_num = -1
+    target_set = set(landmark_frame_indices)
+    while cap2.isOpened() and idx_set_pos < len(landmark_frame_indices):
+        ret, frame2 = cap2.read()
+        if not ret:
+            break
+        frame_num += 1
+        if frame_num not in target_set:
+            continue
+        i = idx_set_pos
+        idx_set_pos += 1
+
+        if scale != 1.0:
+            frame2 = cv2.resize(frame2, (frame_width, frame_height))
+
+        hip = calculate_angle([fRSHDx[i], fRSHDy[i]], [fRHIPx[i], fRHIPy[i]], [fRKNEx[i], fRKNEy[i]])
+        knee = calculate_angle([fRHIPx[i], fRHIPy[i]], [fRKNEx[i], fRKNEy[i]], [fRANKx[i], fRANKy[i]])
+        ankle = calculate_angle([fRKNEx[i], fRKNEy[i]], [fRANKx[i], fRANKy[i]], [fRHEEx[i], fRHEEy[i]])
+
+        joints = [
+            {"name": f"{hip:.1f}", "x": fRHIPx[i] * frame_width, "y": fRHIPy[i] * frame_height},
+            {"name": f"{knee:.1f}", "x": fRKNEx[i] * frame_width, "y": fRKNEy[i] * frame_height},
+            {"name": f"{ankle:.1f}", "x": fRANKx[i] * frame_width, "y": fRANKy[i] * frame_height},
+        ]
+        connections = [(joints[0], joints[1]), (joints[1], joints[2])]
+        circles = [
+            {"radius": 5, "center_x": fRSHDx[i] * frame_width, "center_y": fRSHDy[i] * frame_height, "color": (0, 255, 0)},
+            {"radius": 5, "center_x": fRHIPx[i] * frame_width, "center_y": fRHIPy[i] * frame_height, "color": (0, 255, 0)},
+            {"radius": 5, "center_x": fRKNEx[i] * frame_width, "center_y": fRKNEy[i] * frame_height, "color": (0, 255, 0)},
+            {"radius": 5, "center_x": fRANKx[i] * frame_width, "center_y": fRANKy[i] * frame_height, "color": (0, 255, 0)},
+            {"radius": 5, "center_x": fRHEEx[i] * frame_width, "center_y": fRHEEy[i] * frame_height, "color": (0, 255, 0)},
+            {"radius": 5, "center_x": fRTOEx[i] * frame_width, "center_y": fRTOEy[i] * frame_height, "color": (0, 255, 0)},
+        ]
+        draw_overlay(frame2, hip, knee, ankle, joints=joints, connections=connections, circles=circles)
+        out2.write(frame2)
+
+    cap2.release()
+    out2.release()
+
+    angles_data = pd.DataFrame(angles_data)
+
+    return {
+        "RTOEy": RTOEy, "LTOEy": LTOEy, "fRTOEy": fRTOEy, "fLTOEy": fLTOEy,
+        "fps": fps, "angles_data": angles_data,
+        "output_path": output_path, "output_path2": output_path2,
+        "size1": os.path.getsize(output_path) if os.path.exists(output_path) else 0,
+        "size2": os.path.getsize(output_path2) if os.path.exists(output_path2) else 0,
+    }
+
+
+###### SECTION III: DATA WRANGLING ######
+
+def fourier_filter(data, sampling_freq, critical_freq):
+    N = len(data)
+    freqs = np.fft.fftfreq(N, d=1 / sampling_freq)
+    fft_values = fft(data)
+    fft_values[np.abs(freqs) > critical_freq] = 0
+    return np.real(ifft(fft_values))
+
+
+def extract_peaks(data):
+    peak_indices, _ = sps.find_peaks(data)
+    return [(i, data[i]) for i in peak_indices]
+
+
+def find_dominant_frequency(data, sampling_freq):
+    n = len(data)
+    if n < 4:
+        return 0.3
+    freq = np.fft.fftfreq(n, d=1 / sampling_freq)
+    magnitude = np.abs(np.fft.fft(data))
+    positive_freqs = freq[: n // 2]
+    positive_magnitude = magnitude[: n // 2]
+    if len(positive_magnitude) <= 1:
+        return 0.3
+    dominant_index = np.argmax(positive_magnitude[1:]) + 1
+    return positive_freqs[dominant_index]
+
+
+def normalize_to_gait_cycle(data, troughs, num_points=100):
+    cycles = []
+    for i in range(len(troughs) - 1):
+        start, end = troughs[i][0], troughs[i + 1][0]
+        cycle_data = data[start:end]
+        if len(cycle_data) < 2:
+            continue
+        normalized_cycle = np.interp(np.linspace(0, 1, num_points), np.linspace(0, 1, len(cycle_data)), cycle_data)
+        cycles.append(normalized_cycle)
+    return np.array(cycles)
+
+
+###### SECTION IV: STREAMLIT UI ######
+st.title("Gait Analysis Using Computer Vision")
+st.write("This tool is powered by the ML solution MediaPipe Pose by Google.")
+st.write("Try to keep the video within 15 seconds. Use the downscale option below if your video is high resolution.")
+st.write("Best results come from a video with the person **visible from head to toe** on a **treadmill** / with the "
+         "**camera following the person** while walking. [Example video](https://www.youtube.com/watch?v=Mol0lrRBy3g)")
+
+scale = st.select_slider(
+    "Processing resolution (lower = faster, less memory, slightly less precise)",
+    options=[0.25, 0.5, 0.75, 1.0], value=0.5,
+)
+
+uploaded_file = st.file_uploader("Upload an MP4 File Containing a Person Walking.", type=["mp4"])
+
+if uploaded_file is not None:
+    file_bytes = uploaded_file.getvalue()
+    file_hash = hashlib.md5(file_bytes).hexdigest() + f"_{scale}"
+
+    # Only reprocess if this is a genuinely new upload (or scale changed).
+    # Without this check, ANY widget interaction below (sliders, buttons,
+    # selectboxes) would re-run the full MediaPipe pass on every rerun.
+    if st.session_state.get("results_hash") != file_hash:
+        wd = st.session_state.work_dir
+        input_video_path = os.path.join(wd, "input.mp4")
+        output_video_path = os.path.join(wd, "landmarks.mp4")
+        output_video_path2 = os.path.join(wd, "corrected.mp4")
+        with open(input_video_path, "wb") as f:
+            f.write(file_bytes)
+
+        progress_bar = st.progress(0.0, text="Processing video...")
+
+        def _cb(frac):
+            progress_bar.progress(frac, text=f"Processing video... {int(frac * 100)}%")
+
+        results = process_video(input_video_path, output_video_path, output_video_path2, scale=scale, progress_cb=_cb)
+        progress_bar.empty()
+
+        st.session_state.results_hash = file_hash
+        st.session_state.results = results
+
+    results = st.session_state.get("results")
+
+    if results is not None:
+        RTOEy, LTOEy = results["RTOEy"], results["LTOEy"]
+        fRTOEy, fLTOEy = list(results["fRTOEy"]), list(results["fLTOEy"])
+        fps = results["fps"]
+        angles_data = results["angles_data"]
+        final_output_path, final_output_path2 = results["output_path"], results["output_path2"]
+
+        st.write("Output video sizes (should be non-zero):")
+        st.write(f"Landmarks video: {results['size1']} bytes | Corrected video: {results['size2']} bytes")
+
+        st.subheader("Processed Video with All Pose Landmarks")
+        if results["size1"] > 0:
+            with open(final_output_path, "rb") as f:
+                st.download_button("Download Video with All Pose Landmarks", f.read(),
+                                    file_name="processed_video_landmarks.mp4", mime="video/mp4")
+        else:
+            st.warning("Landmarks video could not be generated correctly.")
+
+        st.subheader("Processed Video with Noise Corrected")
+        if results["size2"] > 0:
+            with open(final_output_path2, "rb") as f:
+                st.download_button("Download Video with Noise Corrected", f.read(),
+                                    file_name="processed_video_noise_corrected.mp4", mime="video/mp4")
+        else:
+            st.warning("Noise-corrected video could not be generated correctly.")
+
+        st.subheader("Right Toe Y-Coordinate Analysis")
+        try:
+            fig, ax = plt.subplots(figsize=(10, 6))
+            ax.plot(np.arange(len(fRTOEy)) / fps, fRTOEy, label="Filtered Data", color="red", marker="x")
+            ax.set_title("Right Toe Y-Coordinate (RAW DATA)")
+            ax.set_xlabel("Time (s)"); ax.set_ylabel("Y-Coordinate")
+            ax.legend(); ax.grid(True)
+            st.pyplot(fig)
+        except Exception as e:
+            st.warning(f"Could not plot right toe y-coordinate: {e}")
+
+        critical_freq = max(0.3, find_dominant_frequency(fRTOEy, fps))
+        st.write(f"Suggested Critical (Walking) Frequency: {critical_freq:.2f} Hz")
+        with st.expander("Click here to adjust if the cadence below does not seem right!"):
+            critical_freq = st.slider("Adjust Critical Frequency", min_value=0.1, max_value=fps / 2,
+                                       value=critical_freq, step=0.1)
+            fRTOEy = fourier_filter(fRTOEy, fps, critical_freq)
+            fig, ax = plt.subplots(figsize=(10, 6))
+            ax.plot(np.arange(len(fRTOEy)) / fps, fRTOEy, label="Filtered Data", color="red", marker="x")
+            ax.set_title("Right Toe Y-Coordinate (FILTERED DATA)")
+            ax.set_xlabel("Time (s)"); ax.set_ylabel("Y-Coordinate")
+            ax.legend(); ax.grid(True)
+            st.pyplot(fig)
+
+        st.subheader("Select Range for Gait Analysis")
+        time_values = [f"{t:.2f} s (Frame {int(t * fps)})" for t in np.arange(0, len(fRTOEy) / fps, 1 / fps)]
+        time_min = st.selectbox("Select minimum time (seconds):", options=time_values, index=0)
+        time_max = st.selectbox("Select maximum time (seconds):", options=time_values, index=len(time_values) - 1)
+        frame_min = int(float(time_min.split(" ")[0]) * fps)
+        frame_max = int(float(time_max.split(" ")[0]) * fps)
+
+        if frame_min > frame_max:
+            st.warning("Minimum time must be <= maximum time.")
+        else:
+            st.write(f"Selected range: {time_min} to {time_max}")
+
+            st.subheader("Peak Detection")
+            peak_df = pd.DataFrame(extract_peaks(fRTOEy), columns=["Frame Index", "Y-Coordinate"])
+            filtered_peaks = peak_df[(peak_df["Frame Index"] >= frame_min) & (peak_df["Frame Index"] <= frame_max)].copy()
+            filtered_peaks["Time (s)"] = filtered_peaks["Frame Index"] / fps
+            if st.button("Show table of right toe peaks"):
+                st.write(filtered_peaks)
+
+            num_of_steps = None
+            cadence = None
+            if len(filtered_peaks) >= 2:
+                try:
+                    filtered_peaks["Step Length"] = filtered_peaks["Frame Index"].diff().fillna(0)
+                    stride_durations = np.diff(filtered_peaks["Frame Index"].values)
+                    step_duration = max(round(filtered_peaks["Step Length"].mean() / 2, 2), 1e-6)
+                    cycle_time = round(np.mean(stride_durations), 2) if len(stride_durations) else 0
+                    cadence = round(60 / (step_duration / fps), 1)
+                    num_of_steps = (len(fRTOEy) / fps) / (step_duration / fps)
+
+                    st.subheader("Gait Characteristics")
+                    st.write(f"**Average Step Duration (Right Leg)**: {round(step_duration / fps, 3)} s")
+                    st.write(f"**Average Cycle Time (Right Leg)**: {round(cycle_time / fps, 3)} s")
+                    st.write(f"**Cadence**: {cadence} steps / minute")
+                    st.write(f"**Total Number of Steps**: {round(num_of_steps)} steps")
+                except Exception as e:
+                    st.warning(f"Could not calculate gait characteristics: {e}")
+            else:
+                st.warning("Not enough peaks in the selected range to calculate gait characteristics.")
+
+            st.subheader("Joint Angles")
+            st.write(angles_data)
+
+            try:
+                angles = pd.to_numeric(angles_data["Hip Flexion-Extension (deg)"], errors="coerce").dropna()
+                cfreq = max(0.3, find_dominant_frequency(angles.values, fps))
+                hip_filtered = fourier_filter(angles.values, fps, cfreq)
+                sliced = pd.Series(hip_filtered)[frame_min:frame_max].reset_index(drop=True)
+                troughs = extract_peaks(sliced.values)
+
+                for label, col in [("Hip", "Hip Flexion-Extension (deg)"),
+                                    ("Knee", "Knee Flexion-Extension (deg)"),
+                                    ("Ankle", "Ankle Dorsiflexion-Plantarflexion (deg)")]:
+                    with st.expander(f"Click to Show Graph: {col} Across a Single Gait Cycle"):
+                        cycles = normalize_to_gait_cycle(angles_data[col].values, troughs)
+                        if len(cycles) == 0:
+                            st.warning("Not enough gait cycles detected in this range.")
+                            continue
+                        mean_cycle, std_cycle = np.mean(cycles, axis=0), np.std(cycles, axis=0)
+                        x = np.linspace(0, 100, len(mean_cycle))
+                        fig, ax = plt.subplots(figsize=(8, 6))
+                        ax.plot(x, mean_cycle, label=f"Mean {label} Angle", color="blue")
+                        ax.fill_between(x, mean_cycle - std_cycle, mean_cycle + std_cycle, color="blue", alpha=0.2, label="±1 STD")
+                        ax.axhline(0, color="red", linestyle="--", linewidth=1.5, label="0°")
+                        ax.set_xlabel("% Gait Cycle"); ax.set_ylabel(f"{col} (deg)")
+                        ax.set_title(f"{label} Angle Progression Across a Single Gait Cycle")
+                        ax.legend()
+                        st.pyplot(fig)
+                        st.write("From Heel Strike (0%) to Toe Off (100%)")
+            except Exception as e:
+                st.warning(f"Could not process joint angle plots: {e}")
+
+            st.subheader("Gait Symmetry using Robinson Index")
+            default_dist = float(num_of_steps * 0.7) if num_of_steps else 0.0
+            distance_input = st.number_input(
+                "Total distance traveled (m) [default assumes 70cm right-leg step length]:",
+                min_value=0.0, value=default_dist, step=0.1)
+
+            critical_freq_l = max(0.3, find_dominant_frequency(fLTOEy, fps))
+            with st.expander("Adjust left toe critical frequency"):
+                critical_freq_l = st.slider("Left toe critical frequency", min_value=0.1, max_value=fps / 2,
+                                             value=critical_freq_l, step=0.1)
+                fLTOEy = fourier_filter(fLTOEy, fps, critical_freq_l)
+                fig, ax = plt.subplots(figsize=(10, 6))
+                ax.plot(np.arange(len(fLTOEy)) / fps, fLTOEy, label="Filtered Data", color="red", marker="x")
+                ax.set_title("Left Toe Y-Coordinate (FILTERED DATA)")
+                ax.legend(); ax.grid(True)
+                st.pyplot(fig)
+
+            left_peak_df = pd.DataFrame(extract_peaks(fLTOEy), columns=["Frame Index", "Y-Coordinate"])
+            left_filtered_peaks = left_peak_df[(left_peak_df["Frame Index"] >= frame_min) & (left_peak_df["Frame Index"] <= frame_max)].copy()
+            left_filtered_peaks["Time (s)"] = left_filtered_peaks["Frame Index"] / fps
+            if st.button("Show table of left toe peaks"):
+                st.write(left_filtered_peaks)
+
+            left_step_duration = None
+            if len(left_filtered_peaks) >= 2:
+                try:
+                    left_filtered_peaks["Step Length"] = left_filtered_peaks["Frame Index"].diff().fillna(0)
+                    left_step_duration = max(round(left_filtered_peaks["Step Length"].mean() / 2, 2), 1e-6)
+                    left_cycle_time = round(np.mean(np.diff(left_filtered_peaks["Frame Index"].values)), 2)
+                    st.write(f"**Average Step Duration (Left Leg)**: {round(left_step_duration / fps, 3)} s")
+                    st.write(f"**Average Cycle Time (Left Leg)**: {round(left_cycle_time / fps, 3)} s")
+                except Exception as e:
+                    st.warning(f"Could not calculate left leg gait characteristics: {e}")
+            else:
+                st.warning("Not enough peaks detected for the left leg in this range.")
+
+            affected_leg = st.radio("Choose which leg is affected:", options=["Left Leg", "Right Leg"])
+
+            if cadence and cadence > 0 and distance_input > 0:
+                try:
+                    left_step_length = (left_step_duration / fps / (len(LTOEy) / fps)) * distance_input if left_step_duration else 0
+                    right_step_length = distance_input / num_of_steps if num_of_steps else 0
+                    st.write(f"**Left Leg Step Length:** {round(left_step_length, 5)} m")
+                    st.write(f"**Right Leg Step Length:** {round(right_step_length, 5)} m")
+
+                    Xa = left_step_length if affected_leg == "Left Leg" else right_step_length
+                    Xu = right_step_length if affected_leg == "Left Leg" else left_step_length
+                    if Xu > 0:
+                        SI = 100 * (Xa - Xu) / Xu
+                        st.latex(r"Robinson~Index~SI = 100 \times \frac{X_a - X_u}{X_u}")
+                        st.write(f"## **Robinson Index (SI):** {SI:.2f}")
+                    else:
+                        st.warning("Unaffected-leg step length is zero; cannot compute Robinson Index.")
+                except Exception as e:
+                    st.warning(f"Could not calculate Robinson Index: {e}")
+            else:
+                st.warning("Need a valid cadence and non-zero distance to compute symmetry.")
+
+            st.title("📊 EXPORT COMBINED DATA")
+            try:
+                n = min(len(RTOEy), len(LTOEy), len(angles_data))
+                combined_data = pd.DataFrame({
+                    "Frame Index": np.arange(n),
+                    "Time (s)": np.arange(n) / fps,
+                    "LTOEy (Raw)": LTOEy[:n],
+                    "RTOEy (Raw)": RTOEy[:n],
+                    "Right Hip Flexion-Extension Angle (deg)": angles_data["Hip Flexion-Extension (deg)"].values[:n],
+                    "Right Knee Flexion-Extension Angle (deg)": angles_data["Knee Flexion-Extension (deg)"].values[:n],
+                    "Right Ankle Dorsiflexion-Plantarflexion Angle (deg)": angles_data["Ankle Dorsiflexion-Plantarflexion (deg)"].values[:n],
+                })
+                csv_data = combined_data.to_csv(index=False).encode("utf-8")
+                st.download_button("📥 Click to Export All Data to CSV", csv_data,
+                                    file_name="gait_analysis_data.csv", mime="text/csv")
+            except Exception as e:
+                st.warning(f"Could not build export CSV: {e}")
+
+st.info("Upload a new file to process the next video — results are cached per-file so adjusting sliders won't reprocess the video.")
+st.warning("Download your processed videos and CSV before closing the tab; temp files are cleared when the session ends.")
